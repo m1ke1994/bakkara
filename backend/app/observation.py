@@ -665,20 +665,10 @@ class ObservationStore:
                 db.execute("INSERT INTO observation_migrations VALUES('draw_rule_v1')")
             self._backfill_legacy_calculations(db)
             db.execute("CREATE INDEX IF NOT EXISTS idx_observations_observed_at ON observations(observed_at)")
-            self._prune_observations(db)
 
     def _prune_observations(self, db: sqlite3.Connection, keep: int = 100) -> None:
-        """Bound the physical hand cache without deleting LIVE attempts or settings."""
-        stale = [row[0] for row in db.execute(
-            "SELECT game_id FROM observations ORDER BY discovered_at DESC, rowid DESC "
-            "LIMIT -1 OFFSET ?", (keep,))]
-        for offset in range(0, len(stale), 400):
-            group = stale[offset:offset + 400]
-            placeholders = ",".join("?" for _ in group)
-            db.execute(f"DELETE FROM predictions WHERE source_game_id IN ({placeholders}) "
-                       f"OR target_game_id IN ({placeholders})", group + group)
-            db.execute(f"DELETE FROM observation_recovery WHERE game_id IN ({placeholders})", group)
-            db.execute(f"DELETE FROM observations WHERE game_id IN ({placeholders})", group)
+        """Deprecated compatibility hook; archival observations are never pruned."""
+        return None
 
     def clear_all(self) -> None:
         """Delete observation state without touching settings, auth, or other tables."""
@@ -859,6 +849,8 @@ class ObservationStore:
         decides when to attempt an old URL so fresh live games have priority.
         """
         discovery_wait = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        discovery_floor = ((datetime.now(timezone.utc) - timedelta(minutes=max(1, within_minutes))).isoformat()
+                           if getattr(self, "monitor_only", False) else "")
         retry_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
@@ -866,12 +858,12 @@ class ObservationStore:
                 SELECT o.game_id,o.url,o.game_time,o.round_number,o.site_status,o.list_position,
                        o.player_score,o.banker_score
                 FROM observations o LEFT JOIN observation_recovery r ON r.game_id=o.game_id
-                WHERE o.url!='' AND o.discovered_at<=?
+                WHERE o.url!='' AND o.discovered_at<=? AND o.discovered_at>=?
                   AND (r.checked_at IS NULL OR r.checked_at<=?)
                   AND (o.calculation_status!='complete'
                        OR (json_array_length(o.cards_json)=2 AND r.checked_at IS NULL))
                 ORDER BY r.checked_at IS NOT NULL,o.discovered_at DESC LIMIT 40
-            """, (discovery_wait, retry_cutoff)).fetchall()
+            """, (discovery_wait, discovery_floor, retry_cutoff)).fetchall()
         return [Game(row["game_id"], row["url"], row["game_time"] or "",
                      row["round_number"] or "", row["site_status"],
                      row["list_position"], player_score=row["player_score"] or "",
@@ -1026,7 +1018,6 @@ class ObservationStore:
                 db.execute("""UPDATE observations SET baccarat_outcome=? WHERE game_id=?
                     AND baccarat_outcome NOT IN ('DRAW','PLAYER','BANKER')""",
                     (baccarat_outcome, game.game_id))
-            self._prune_observations(db)
             return True
 
     def confirm_baccarat_outcome(
@@ -1220,24 +1211,28 @@ class ObservationStore:
 
     def finished_game_ids(self) -> set[str]:
         """IDs with a confirmed final Player hand; incomplete finished rows are recoverable."""
+        discovery_floor = ((datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+                           if getattr(self, "monitor_only", False) else "")
         with sqlite3.connect(self.path) as db:
             rows = db.execute(
                 """SELECT game_id FROM observations
                 WHERE (player_hand_final=1 OR finished_at IS NOT NULL)
                 AND final_snapshot_reverified=1 AND calculation_status='complete'
-                AND completeness='CONFIRMED' AND cards_json<>'[]' """
+                AND completeness='CONFIRMED' AND cards_json<>'[]' AND discovered_at>=? """, (discovery_floor,)
             ).fetchall()
         return {row[0] for row in rows}
 
     def recoverable_game_for_round(self, round_number: str, excluded_ids: set[str] | None = None) -> Game | None:
         """Return a previously discovered, still-unconfirmed game with the requested round number."""
         excluded_ids = excluded_ids or set()
+        discovery_floor = ((datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+                           if getattr(self, "monitor_only", False) else "")
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute("""SELECT game_id,url,game_time,round_number,site_status,list_position,
                 player_score,banker_score FROM observations
-                WHERE round_number=? AND calculation_status!='complete'
-                ORDER BY list_position""", (round_number,)).fetchall()
+                WHERE round_number=? AND calculation_status!='complete' AND discovered_at>=?
+                ORDER BY CASE WHEN ? THEN discovered_at ELSE '' END DESC,list_position""", (round_number, discovery_floor, int(getattr(self, "monitor_only", False)))).fetchall()
         row = next((item for item in rows if item["game_id"] not in excluded_ids and item["url"]), None)
         if not row:
             return None

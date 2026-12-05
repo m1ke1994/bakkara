@@ -880,6 +880,7 @@ class BrowserService:
         task, self.monitor_task = self.monitor_task, None
         if task and task is not asyncio.current_task():
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.context:
             try:
                 await self.context.close()
@@ -1141,6 +1142,9 @@ class BrowserService:
         retry_after: dict[str, float] = {}
         self.event("INFO", f"Загружено завершённых игр из истории: {len(processed_ids)}.")
         while self.context is not None and self.page is not None:
+            if getattr(self, "monitor_only", False):
+                now = asyncio.get_running_loop().time()
+                retry_after = {gid: due for gid, due in retry_after.items() if due > now}
             if not authorization_allows_observation(self.authorization):
                 if self.authorization == "ACCESS_DENIED":
                     self.observation_status = "ACCESS_DENIED"
@@ -2732,10 +2736,13 @@ class BrowserService:
 
                 if hand_final:
                     if saved:
-                        outcome = await self._confirm_outcome_from_snapshot(
-                            game, cards, outcome_snapshot, page=self.page)
-                        if not outcome:
-                            await self._handoff_outcome_page(game, cards)
+                        # A second-card monitor only needs final Player cards.
+                        # Do not open a new Chromium tab to collect Banker outcomes.
+                        if not getattr(self, "monitor_only", False):
+                            outcome = await self._confirm_outcome_from_snapshot(
+                                game, cards, outcome_snapshot, page=self.page)
+                            if not outcome:
+                                await self._handoff_outcome_page(game, cards)
                         processed_ids.add(game.game_id)
                         retry_after.pop(game.game_id, None)
                         self._set_lifecycle_state(game.game_id, "FINALIZED")
@@ -2931,7 +2938,7 @@ class BrowserService:
             selector for selector in (settings.currency_selector, *settings.currency_selector_fallbacks)
             if selector
         ))
-        if not selectors or not settings.currency_text:
+        if (not selectors or not settings.currency_text) and not settings.public_read_only:
             return "CHECK_ERROR", "В настройках не указан признак авторизации."
         login_surface = await self.page.evaluate("""() => {
           const path = location.pathname.toLowerCase();
@@ -2957,6 +2964,10 @@ class BrowserService:
         if denied:
             return "ACCESS_DENIED", ("Букмекер сообщил «Доступ запрещён». "
                                      "Сканирование недоступно, пока сайт не разрешит доступ.")
+        # Public monitoring requires no account/balance marker. Explicit
+        # login screens and access refusals have already been checked.
+        if settings.public_read_only:
+            return "PUBLIC_VIEW", "Публичная страница: наблюдение без ставок."
         currency_pattern = re.compile(
             rf"(?<![A-Za-zА-Яа-я0-9]){re.escape(settings.currency_text)}(?![A-Za-zА-Яа-я0-9])"
         )

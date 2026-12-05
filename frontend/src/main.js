@@ -1,5 +1,7 @@
 import { createApp } from 'vue'
-import App from './App.vue'
 import './style.css'
 
-createApp(App).mount('#app')
+const component = import.meta.env.VITE_MONITOR_ONLY === '1'
+  ? import('./MonitorApp.vue')
+  : import('./App.vue')
+component.then(({ default: App }) => createApp(App).mount('#app'))

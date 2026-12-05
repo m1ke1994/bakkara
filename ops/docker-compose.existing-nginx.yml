@@ -6,7 +6,14 @@ services:
       context: ..
       dockerfile: ops/Dockerfile.backend
     container_name: bakkara-api
+    command: ["python", "-m", "uvicorn", "app.monitor_main:app", "--host", "0.0.0.0", "--port", "8010", "--workers", "1"]
+    stop_grace_period: 85s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     init: true
     shm_size: "1gb"
     env_file:
@@ -17,6 +24,7 @@ services:
       BAKKARA_AUTH_ENABLED: "1"
       BROWSER_PROFILE_DIR: /data/chromium
       OBSERVATION_DB: /data/observations.sqlite3
+      BAKKARA_MONITOR_STALE_SECONDS: "${BAKKARA_MONITOR_STALE_SECONDS:-300}"
     volumes:
       - ../data:/data
     healthcheck:
@@ -34,9 +42,14 @@ services:
       dockerfile: ops/Dockerfile.frontend
     container_name: bakkara-ui
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       bakkara-api:
-        condition: service_healthy
+        condition: service_started
     networks:
       - ydro_network
 

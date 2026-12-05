@@ -4,6 +4,7 @@ COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
 # Frontend API URLs MUST be relative on the same HTTPS origin.
+ENV VITE_MONITOR_ONLY=1
 RUN npm run build
 
 FROM nginx:stable-alpine
