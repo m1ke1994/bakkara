@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert'
 import { parseArchives, fromHistory, analyze, LADDER } from './markerAnalysis.mjs'
 import fs from 'node:fs'
 assert.equal(LADDER.reduce((a,b)=>a+b),10000)
+assert.deepEqual(LADDER, [60,126,266,562,1187,2506,5293])
 const line = (n, p, b, hour='03', minute='00') => `[01.12.2026 ${hour}:${minute}] #n${n}. 1(${p}) - 2(${b}) #C${(p.match(/[♥♦♣♠]/g)||[]).length}_${(b.match(/[♥♦♣♠]/g)||[]).length}`
 const a = line(1,'A♥2♣','3♦4♣5♥'), b = line(2,'A♠2♦3♣','4♥5♣'), c = line(3,'A♦2♣','3♥4♣')
 const first = parseArchives([{name:'1',text:a+'\n'+b},{name:'2',text:c+'\n'+c}])

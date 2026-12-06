@@ -2,7 +2,8 @@
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from app.cycle18 import Cycle18Engine, following, round_number, is_next, order_physical_rounds, preview_two_rounds
+from app.cycle18 import (Cycle18Engine, STRATEGY_MARKERS, following, marker_analysis,
+                          round_number, is_next, order_physical_rounds, preview_two_rounds)
 from app.observation import Game, ObservationStore
 
 
@@ -21,6 +22,28 @@ def add_round(store, number, *, cards=None):
         player_hand_final=True,
     )
     return game
+
+
+def marker_row(number, player_count, banker_count, second_suit="diamonds"):
+    player = [{"position": i + 1, "rank": "9", "suit": "hearts"} for i in range(player_count)]
+    if player_count >= 2:
+        player[1]["suit"] = second_suit
+    banker = [{"position": i + 1, "rank": "8", "suit": "clubs"} for i in range(banker_count)]
+    return {
+        "round_number": str(number), "finished_at": "2026-12-06T10:00:00+00:00",
+        "player_hand_final": 1, "final_snapshot_reverified": 1,
+        "banker_hand_final": 1, "banker_cards_json": __import__("json").dumps(banker),
+        "cards_json": __import__("json").dumps(player),
+    }
+
+
+def test_marker_strategy_requires_2_3_then_3_2_and_uses_second_card():
+    sources = {10: marker_row(10, 2, 3), 11: marker_row(11, 3, 2, "spades")}
+    forecast = marker_analysis(12, sources)
+    assert forecast["source_round_numbers"] == [10, 11]
+    assert forecast["predicted_suit"] == "spades"
+    assert marker_analysis(13, sources) is None
+    assert marker_analysis(12, {10: marker_row(10, 2, 2), 11: marker_row(11, 3, 2)}) is None
 
 
 def test_round_wrap_and_unknown_are_not_guessed():

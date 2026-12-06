@@ -31,12 +31,13 @@ STRATEGY_HOT_8 = "hot_suits_8_spread_6"
 STRATEGY_FIVE = "vote_3_10_24_31_40_step3_reverse"
 STRATEGY_53 = "facecards_53"
 STRATEGY_SECOND_CARD = "second_player_card"
+STRATEGY_MARKERS = "markers_2_3_to_3_2"
 DRAW_DIAMOND_PAUSE_ROUNDS = 12
 HOT_WINDOW = 8
 HOT_MIN_SPREAD = 6
 HOT_MAX_GAP_SECONDS = 185
 VOTE_STRATEGIES = (STRATEGY_VOTE, STRATEGY_VOTE_DRAW_12, STRATEGY_FIVE, STRATEGY_EIGHT)
-AVAILABLE_STRATEGIES = (STRATEGY_N18,) + VOTE_STRATEGIES + (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_SECOND_CARD)
+AVAILABLE_STRATEGIES = (STRATEGY_N18,) + VOTE_STRATEGIES + (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_SECOND_CARD, STRATEGY_MARKERS)
 VOTE_OFFSETS = (3, 10, 24, 31, 40)
 SUIT_PRIORITY = ("hearts", "diamonds", "clubs", "spades")
 STRATEGY_OPTIONS = (
@@ -56,6 +57,8 @@ STRATEGY_OPTIONS = (
                     "максимум 9 денежных шагов. После WIN снова ждать 3 LOSE."},
     {"id": STRATEGY_53, "label": "53%",
      "description": "16 соответствий A/K/Q/J; зеркало для средней из трёх; пропуск 4 игр после X; прогрев 40"},
+    {"id": STRATEGY_MARKERS, "label": "Ставка по маркерам",
+     "description": "Только последовательные финальные раздачи 2/3 → 3/2; масть второй карты игрока второй раздачи; проверка следующей раздачи"},
     {"id": STRATEGY_SECOND_CARD, "label": "Вторая карта · масть N−1",
      "description": "Берём масть второй карты Игрока из предыдущей подтверждённой раздачи; "
                     "каждая следующая раздача — новый прогноз; старт после первой подтверждённой руки"},
@@ -63,7 +66,8 @@ STRATEGY_OPTIONS = (
 
 
 def strategy_warmup(strategy: str) -> int:
-    return (1 if strategy == STRATEGY_SECOND_CARD
+    return (2 if strategy == STRATEGY_MARKERS
+            else 1 if strategy == STRATEGY_SECOND_CARD
             else WARMUP_53 if strategy == STRATEGY_53
             else HOT_WINDOW if strategy == STRATEGY_HOT_8
             else 40 if strategy in VOTE_STRATEGIES else WARMUP)
@@ -115,6 +119,13 @@ def source_verified(row: dict[str, Any] | None, strategy: str) -> bool:
     """The hot-suit strategy must not depend on calculated_suit/suit_map."""
     if strategy in (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_SECOND_CARD):
         return bool(verified_player_cards(row))
+    if strategy == STRATEGY_MARKERS:
+        try:
+            banker = json.loads(row.get("banker_cards_json") or "[]")
+        except (TypeError, ValueError):
+            return False
+        return bool(row.get("banker_hand_final") and verified_player_cards(row)
+                    and len(banker) in (2, 3))
     return bool(verified_suit(row)) if row else False
 
 
@@ -259,6 +270,38 @@ def second_card_analysis(number: int, sources: dict[int, dict[str, Any]]) -> dic
     }
 
 
+def marker_analysis(number: int, sources: dict[int, dict[str, Any]]) -> dict[str, Any] | None:
+    """Use only consecutive finalized 2/3 then 3/2 hands as markers."""
+    first_number = ((number - 3) % ROUND_MAX) + 1
+    second_number = ((number - 2) % ROUND_MAX) + 1
+    first, second = sources.get(first_number), sources.get(second_number)
+    if not first or not second:
+        return None
+    first_player, second_player = verified_player_cards(first), verified_player_cards(second)
+    try:
+        first_banker = json.loads(first.get("banker_cards_json") or "[]")
+        second_banker = json.loads(second.get("banker_cards_json") or "[]")
+    except (TypeError, ValueError):
+        return None
+    if (not first.get("banker_hand_final") or not second.get("banker_hand_final")
+            or len(first_player) != 2 or len(first_banker) != 3
+            or len(second_player) != 3 or len(second_banker) != 2):
+        return None
+    symbol = normalize_suit(second_player[1].get("suit"))
+    if symbol is None:
+        return None
+    return {
+        "predicted_suit": SUIT_SYMBOL_TO_NAME[symbol],
+        "source_round_number": second_number,
+        "source_round_numbers": [first_number, second_number],
+        "marker_round_numbers": [first_number, second_number],
+        "votes": [{"offset": 1, "round_number": second_number,
+                   "suit": SUIT_SYMBOL_TO_NAME[symbol],
+                   "card": f"{second_player[1]['rank']}{symbol}", "card_position": 2}],
+        "vote_count": 1, "partial_vote": False, "missing_source_round_numbers": [],
+    }
+
+
 def predict_target(number: int, sources: dict[int, dict[str, Any]],
                    strategy: str = STRATEGY_N18) -> dict[str, Any] | None:
     """One advance prediction from exact, verified physical source rounds.
@@ -273,6 +316,8 @@ def predict_target(number: int, sources: dict[int, dict[str, Any]],
         return None
     if strategy == STRATEGY_SECOND_CARD:
         return second_card_analysis(number, sources)
+    if strategy == STRATEGY_MARKERS:
+        return marker_analysis(number, sources)
     if strategy == STRATEGY_HOT_8:
         result = hot_window_analysis(number, sources)
         return result if result["predicted_suit"] else None
@@ -713,7 +758,7 @@ class Cycle18Engine:
             rows = [dict(row) for row in db.execute("""
                 SELECT game_id,round_number,discovered_at,finished_at,
                        cards_json,completeness,calculated_suit,calculation_status,
-                        final_snapshot_reverified,player_hand_final,banker_hand_final,
+                       final_snapshot_reverified,player_hand_final,banker_hand_final,banker_cards_json,
                        scan_result,reason,last_scanned_at,observed_at,baccarat_outcome
                 FROM observations
                 WHERE discovered_at>=?
