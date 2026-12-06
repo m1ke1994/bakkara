@@ -17,7 +17,8 @@ from .cycle18 import moment
 from .config import settings
 from .live_bets import LiveBets, settle_test_hand
 from .strategy_eight import STRATEGY_EIGHT
-from .cycle18 import STRATEGY_SECOND_CARD
+from .cycle18 import STRATEGY_SECOND_CARD, STRATEGY_MARKERS
+from .marker_demo import marker_predeal
 from .live_executor import PlacementError
 from .live_coupon_test import place_regular_coupon
 from .live_market_probe import INIT_SCRIPT
@@ -602,6 +603,9 @@ class BrowserService:
         strategy_config = (self.cycle_engine.get_strategy()
                            if callable(getattr(self.cycle_engine, "get_strategy", None)) else {})
         selected_strategy = strategy_config.get("selected")
+        if selected_strategy == STRATEGY_MARKERS:
+            self.event("WARNING", "Стратегия по маркерам доступна только для виртуального теста; LIVE не вызывается.")
+            return
         if first_round_test and int(strategy_config.get("entry_losses") or 0) > 0:
             self.event("WARNING", "Тест первой раздачи отключите перед LIVE: "
                        "он обходит обязательное ожидание виртуальных LOSE.")
@@ -935,8 +939,19 @@ class BrowserService:
     async def start(self) -> None:
         async with self.lock:
             if self.context is not None:
-                self.event("INFO", "Браузер уже запущен.")
-                return
+                if self.page is not None and not self.page.is_closed():
+                    observer = getattr(self, "observation_task", None)
+                    if observer is not None and not observer.done():
+                        self.event("INFO", "Наблюдение активно; браузер не перезапускаем.")
+                        return
+                    try:
+                        await asyncio.wait_for(self.page.evaluate("1"), timeout=3)
+                        self.event("INFO", "Браузер уже запущен.")
+                        return
+                    except Exception:
+                        pass
+                self.event("WARNING", "Контекст Chromium недоступен; восстанавливаем без очистки профиля.")
+                await self._close_locked()
             if not settings.target_url:
                 self.status = "ERROR"
                 self.diagnostic = "В настройках не указан адрес целевой страницы."
@@ -1244,6 +1259,37 @@ class BrowserService:
                        f"{result['baccarat_outcome']} ({result['player_score']}:{result['banker_score']}); "
                        f"карты Игрока и Банкира подтверждены.")
         return result
+
+    async def _refresh_marker_virtual(self, current: dict[str, Any], *, predeal: bool = False):
+        """Analytics must not interrupt reading a physical round on DB failure."""
+        try:
+            result = await asyncio.to_thread(self.cycle_engine.refresh, current, marker_predeal=predeal)
+            return result.get("marker_demo") or {}
+        except Exception as exc:
+            self.event("WARNING", f"MARKER_ANALYSIS_ERROR: {type(exc).__name__}; наблюдение продолжается.")
+            return None
+
+    async def _complete_marker_hand(self, game: Game, cards: list[dict[str, Any]],
+                                    snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        """For virtual marker analysis keep the same page until both hands are final."""
+        loop = asyncio.get_running_loop()
+        page = self.page
+        deadline = loop.time() + max(3.0, min(30.0, settings.finished_recovery_timeout_seconds))
+        while page is not None and not page.is_closed():
+            async with self.page_lock:
+                outcome = await self._confirm_outcome_from_snapshot(
+                    game, cards, snapshot, page=page, allow_missing_player=True)
+                if outcome:
+                    return outcome
+            if loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.15)
+            async with self.page_lock:
+                snapshot = await self._inspect_game_dom(
+                    settings.player_name_text, settings.banker_name_text, page=page)
+        self.event("WARNING", f"MARKER_INCOMPLETE №{game.round_number}: "
+                   "финальные карты Банкира не подтверждены; маркер исключён.")
+        return None
 
     async def _watch_outcome(
         self, game: Game, player_cards: list[dict[str, Any]], page: Page,
@@ -2683,6 +2729,10 @@ class BrowserService:
         next_diagnostic_at = started_at + diagnostic_interval
         poll_seconds = min(max(getattr(settings, "card_poll_seconds", 0.15), 0.1), 0.25)
         second_card_only = self._second_card_observation_active()
+        engine = getattr(self, "cycle_engine", None)
+        marker_session = bool(engine is not None and callable(getattr(engine, "get_strategy", None))
+                              and engine.get_strategy().get("active") == STRATEGY_MARKERS)
+        marker_probe_done = False
         if second_card_only:
             self.event("INFO", "SECOND_CARD_FAST_PATH: считаем только карты Игрока; "
                        "считывание Банкира, ожидание его результата и отдельная вкладка отключены.")
@@ -2733,7 +2783,8 @@ class BrowserService:
             self.event("INFO", f"NEXT_ROUND_OPENED Раздача №{game.round_number or game.game_id}, "
                        f"ID {game.game_id}: открыта за {(page_ready_at-navigation_started)*1000:.0f} мс.")
 
-            await self._live_before_cards(game)
+            if not marker_session:
+                await self._live_before_cards(game)
 
             while True:
                 if getattr(self, "authorization", "AUTHORIZED") == "AUTH_LOST":
@@ -2984,14 +3035,34 @@ class BrowserService:
                         last_saved_signature = save_signature
                     self.event("INFO", f"Раздача №{game.round_number or game.game_id}, ID {game.game_id}: сохранение заняло {(loop.time()-persist_started)*1000:.0f} мс.")
 
+                if (marker_session and not marker_probe_done and saved and not cards
+                        and not finish_seen and classify_game(game) not in ("STARTED", "FINISHED")
+                        and not diagnostics.get("banker_initial_ranks")
+                        and not diagnostics.get("baccarat_result_visible")
+                        and marker_predeal(diagnostics, game.url)):
+                    # Explicit fresh observation, not an HTTP/UI polling side effect.
+                    demo = await self._refresh_marker_virtual(current, predeal=True)
+                    marker_probe_done = demo is not None
+                    if demo and demo.get("game_id") == game.game_id and demo.get("result") == "PENDING":
+                        self.event("INFO", f"MARKER_VIRTUAL_PENDING №{game.round_number}: один виртуальный тест 10 ₽.")
+
                 if hand_final:
                     if saved:
-                        # Start settling the previous LIVE attempt as soon as
-                        # the final Player hand is persisted. Overlap this with
-                        # Banker outcome recovery and the next-page navigation.
-                        self._pending_live_settlement = asyncio.create_task(
-                            self._live_after_cards(game, dict(self.current_observation or {})))
-                        if second_card_only:
+                        if marker_session:
+                            outcome = await self._complete_marker_hand(game, cards, outcome_snapshot)
+                            if outcome:
+                                self.event("INFO", f"MARKER_HAND №{game.round_number}: "
+                                           f"{len(cards)}/{len(outcome['banker_cards'])}.")
+                            demo = await self._refresh_marker_virtual(dict(self.current_observation or {}))
+                            if demo and demo.get("game_id") == game.game_id and demo.get("result") in ("WIN", "LOSE"):
+                                self.event("INFO", f"MARKER_VIRTUAL_RESULT №{game.round_number}: {demo['result']}.")
+                        else:
+                            # Preserve the existing LIVE settlement and handoff for other strategies.
+                            self._pending_live_settlement = asyncio.create_task(
+                                self._live_after_cards(game, dict(self.current_observation or {})))
+                        if marker_session:
+                            pass  # Both hands were handled on the original page above.
+                        elif second_card_only:
                             # For N-1 the final Player hand alone determines
                             # both the current WIN/LOSE and the next signal.
                             # Reuse the SAME page directly for N+1: creating

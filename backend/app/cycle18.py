@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .history_audit import audit_history
+from .marker_demo import update_marker_demo
 from .observation import evaluate_prediction, valid_card_rank
 from .suit_calculator import SUIT_SYMBOL_TO_NAME, calculate_cards_suit, calculate_suit, normalize_suit
 from .strategy_53 import MAX_GAP_53, PAUSE_53, WARMUP_53, map_facecard_53
@@ -77,6 +78,7 @@ def strategy_offsets(strategy: str) -> tuple[int, ...]:
     return (tuple(range(1, WARMUP_53 + 1)) if strategy == STRATEGY_53
             else tuple(range(1, HOT_WINDOW + 1)) if strategy == STRATEGY_HOT_8
             else VOTE_OFFSETS if strategy in VOTE_STRATEGIES
+            else (2, 1) if strategy == STRATEGY_MARKERS
             else (1,) if strategy == STRATEGY_SECOND_CARD else (CYCLE,))
 
 
@@ -115,17 +117,19 @@ def verified_player_cards(row: dict[str, Any] | None) -> list[dict[str, Any]]:
     return captured_cards(row)
 
 
+def verified_banker_cards(row: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Only final Banker hands with valid card positions, ranks and suits."""
+    if not row or not row.get("banker_hand_final"):
+        return []
+    return captured_cards({**row, "cards_json": row.get("banker_cards_json")})
+
+
 def source_verified(row: dict[str, Any] | None, strategy: str) -> bool:
     """The hot-suit strategy must not depend on calculated_suit/suit_map."""
     if strategy in (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_SECOND_CARD):
         return bool(verified_player_cards(row))
     if strategy == STRATEGY_MARKERS:
-        try:
-            banker = json.loads(row.get("banker_cards_json") or "[]")
-        except (TypeError, ValueError):
-            return False
-        return bool(row.get("banker_hand_final") and verified_player_cards(row)
-                    and len(banker) in (2, 3))
+        return bool(verified_player_cards(row) and verified_banker_cards(row))
     return bool(verified_suit(row)) if row else False
 
 
@@ -275,16 +279,14 @@ def marker_analysis(number: int, sources: dict[int, dict[str, Any]]) -> dict[str
     first_number = ((number - 3) % ROUND_MAX) + 1
     second_number = ((number - 2) % ROUND_MAX) + 1
     first, second = sources.get(first_number), sources.get(second_number)
-    if not first or not second:
+    if (not first or not second
+            or round_number(first.get("round_number")) != first_number
+            or round_number(second.get("round_number")) != second_number
+            or not is_next(first, second)):
         return None
     first_player, second_player = verified_player_cards(first), verified_player_cards(second)
-    try:
-        first_banker = json.loads(first.get("banker_cards_json") or "[]")
-        second_banker = json.loads(second.get("banker_cards_json") or "[]")
-    except (TypeError, ValueError):
-        return None
-    if (not first.get("banker_hand_final") or not second.get("banker_hand_final")
-            or len(first_player) != 2 or len(first_banker) != 3
+    first_banker, second_banker = verified_banker_cards(first), verified_banker_cards(second)
+    if (len(first_player) != 2 or len(first_banker) != 3
             or len(second_player) != 3 or len(second_banker) != 2):
         return None
     symbol = normalize_suit(second_player[1].get("suit"))
@@ -739,11 +741,15 @@ class Cycle18Engine:
         with sqlite3.connect(self.path) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle18_history_audit'").fetchone():
                 db.execute("DELETE FROM cycle18_history_audit")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='marker_virtual_tests'").fetchone():
+                db.execute("DELETE FROM marker_virtual_tests")
             db.execute("DELETE FROM cycle18_forecasts")
             db.execute("DELETE FROM cycle18_sessions")
 
-    def refresh(self, current: dict[str, Any] | None = None) -> dict[str, Any]:
+    def refresh(self, current: dict[str, Any] | None = None, *,
+                marker_predeal: bool = False) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
+        marker_demo = None
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA busy_timeout=3000")
@@ -968,6 +974,10 @@ class Cycle18Engine:
                  "discovered_at": row["target_discovered_at"] or row["created_at"]}
                 for row in forecasts
             ])
+            if strategy == STRATEGY_MARKERS:
+                marker_demo = update_marker_demo(
+                    db, sid, forecasts, by_id, current, now.isoformat(),
+                    predeal=marker_predeal and stopped_at is None)
 
 
         eight_progress = None
@@ -1047,7 +1057,7 @@ class Cycle18Engine:
                 # voting mode preserve the attempted-loss count over skipped
                 # physical rounds, provided the time gap is still plausible.
                 continue
-            if previous and strategy not in (STRATEGY_HOT_8, STRATEGY_53) and (
+            if previous and strategy not in (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_MARKERS) and (
                 not self._close_in_time(previous, row)
                 or (strategy in (STRATEGY_N18, STRATEGY_FIVE)
                     and following(previous["target_round_number"]) != row["target_round_number"])
@@ -1119,6 +1129,7 @@ class Cycle18Engine:
             "entry_losses": entry_losses,
             "entry_gate": entry_gate,
             "strategy_eight": eight_gate,
+            "marker_demo": marker_demo,
             "pause_triggers": pause_triggers[-25:],
             "filter_skipped_count": sum(row["mode"] == "FILTER" for row in forecasts),
             "filter_skipped_wins": sum(row["mode"] == "FILTER" and row["result"] == "WIN" for row in forecasts),
@@ -1196,6 +1207,7 @@ class Cycle18Engine:
             "captured_count": 0, "verified_count": 0,
             "pause_enabled": strategy == STRATEGY_VOTE_DRAW_12,
             "strategy_eight": None,
+            "marker_demo": None,
             "entry_gate": None,
             "entry_losses": 0,
             "pause_triggers": [], "filter_skipped_count": 0,

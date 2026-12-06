@@ -46,6 +46,67 @@ def test_marker_strategy_requires_2_3_then_3_2_and_uses_second_card():
     assert marker_analysis(12, {10: marker_row(10, 2, 2), 11: marker_row(11, 3, 2)}) is None
 
 
+def test_marker_rejects_stale_or_invalid_banker_sources():
+    import json
+    from app.cycle18 import strategy_offsets
+    first = marker_row(10, 2, 3)
+    second = marker_row(11, 3, 2, "spades")
+    assert strategy_offsets(STRATEGY_MARKERS) == (2, 1)
+    assert marker_analysis(12, {10: first, 11: second}) is not None
+    stale = dict(second, finished_at="2026-12-06T11:00:00+00:00")
+    assert marker_analysis(12, {10: first, 11: stale}) is None
+    invalid = dict(first, banker_cards_json=json.dumps([{}, {}, {}]))
+    assert marker_analysis(12, {10: invalid, 11: second}) is None
+    assert marker_analysis(12, {10: first, 11: dict(second, banker_hand_final=0)}) is None
+
+
+def test_marker_virtual_session_is_one_fixed_test(tmp_path):
+    import json
+    path = tmp_path / "observations.sqlite3"
+    store, engine = ObservationStore(path), Cycle18Engine(path)
+    engine.save_strategy(STRATEGY_MARKERS)
+    engine.start_session()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS live_control(id INTEGER PRIMARY KEY, mode TEXT)")
+        db.execute("INSERT OR REPLACE INTO live_control(id,mode) VALUES(1,'DEMO')")
+
+    def add_marker(number, pc, bc):
+        row = marker_row(number, pc, bc, "spades")
+        game = add_round(store, number, cards=json.loads(row["cards_json"]))
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE observations SET banker_hand_final=1,banker_cards_json=? WHERE game_id=?",
+                       (row["banker_cards_json"], game.game_id))
+
+    add_marker(9, 2, 2)
+    add_marker(10, 2, 3)
+    assert engine.refresh()["marker_demo"]["result"] == "WAITING"
+    add_marker(11, 3, 2)
+    target = Game("round-12", "https://example.test/baccarat/12-player-banker",
+                  "00:00", "12", "Не началась", 12)
+    store.upsert(target, [], "PARTIAL", "", "SCANNING")
+    current = {"game_id": target.game_id, "round_number": "12"}
+    assert engine.refresh(current)["marker_demo"]["result"] == "WAITING"
+    demo = engine.refresh(current, marker_predeal=True)["marker_demo"]
+    assert demo["source_round_numbers"] == [10, 11]
+    assert demo["suit"] == "spades"
+    assert demo["amount"] == 10 and demo["result"] == "PENDING"
+    add_round(store, 12, cards=[
+        {"position": 1, "rank": "7", "suit": "spades"},
+        {"position": 2, "rank": "2", "suit": "clubs"},
+    ])
+    demo = engine.refresh()["marker_demo"]
+    assert demo["result"] == "WIN" and demo["net"] == 9
+    add_marker(13, 2, 3)
+    add_marker(14, 3, 2)
+    target2 = Game("round-15", "https://example.test/baccarat/15-player-banker",
+                   "00:00", "15", "Не началась", 15)
+    store.upsert(target2, [], "PARTIAL", "", "SCANNING")
+    demo2 = engine.refresh({"game_id": target2.game_id, "round_number": "15"},
+                           marker_predeal=True)["marker_demo"]
+    assert demo2["game_id"] == target.game_id
+    assert demo2["result"] == "WIN"
+
+
 def test_round_wrap_and_unknown_are_not_guessed():
     assert round_number("1440") == 1440
     assert round_number("not-known") is None

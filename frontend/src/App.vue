@@ -91,7 +91,8 @@ const activeStrategy = computed(() => cycle18.value.session_active
   ? cycle18.value.strategy : (strategyInfo.value.selected || 'n18'))
 const activeEntryThreshold = computed(() => Number(cycle18.value.session_active
   ? cycle18.value.entry_losses ?? 0 : strategyInfo.value.entry_losses ?? 0))
-const strategyLabel = computed(() => activeStrategy.value === 'vote_3_10_24_31_40_after_3_losses'
+const strategyLabel = computed(() => activeStrategy.value === 'markers_2_3_to_3_2'
+  ? 'Ставка по маркерам' : activeStrategy.value === 'vote_3_10_24_31_40_after_3_losses'
   ? 'Стратегия №8 · вход после 3 LOSE' : activeStrategy.value === 'second_player_card'
   ? 'Вторая карта · масть N−1' : activeStrategy.value === 'n18'
   ? 'Цикл N−18' : activeStrategy.value === 'facecards_53'
@@ -99,7 +100,8 @@ const strategyLabel = computed(() => activeStrategy.value === 'vote_3_10_24_31_4
     ? 'Частые масти · 8 раздач / разница ≥6' : activeStrategy.value.endsWith('_draw_diamond_12')
       ? 'Голосование + ничья ♦ / пропуск 12' : activeStrategy.value === 'vote_3_10_24_31_40_step3_reverse'
         ? 'Стратегия 5 · обратный 3-й шаг' : 'Голосование N−3/10/24/31/40')
-const strategyShortLabel = computed(() => activeStrategy.value === 'vote_3_10_24_31_40_after_3_losses' ? 'стратегия 8'
+const strategyShortLabel = computed(() => activeStrategy.value === 'markers_2_3_to_3_2' ? 'маркеры'
+  : activeStrategy.value === 'vote_3_10_24_31_40_after_3_losses' ? 'стратегия 8'
   : activeStrategy.value === 'second_player_card' ? 'вторая карта'
   : activeStrategy.value === 'n18' ? 'цикл 18'
   : activeStrategy.value === 'facecards_53' ? '53%'
@@ -446,6 +448,14 @@ onBeforeUnmount(() => {
         <span class="diagnostic">{{ observing ? 'Сканирование активно: для смены фильтра сначала остановите его.' : (strategyDirty ? 'Выбор или порог изменён — нажмите «Сохранить стратегию».' : 'Настройка хранится в базе данных бэкенда.') }}</span>
       </div>
       <p v-if="strategyNotice" class="strategy-notice">{{ strategyNotice }}</p>
+      <div v-if="activeStrategy === 'markers_2_3_to_3_2'" class="diagnostic" data-testid="marker-virtual-test">
+        <p><strong>Однократная виртуальная проверка: 10 ₽, коэффициент 1,90.</strong> Отправка купонов не выполняется.</p>
+        <p v-if="live.mode !== 'DEMO'">Для виртуальной проверки необходим режим DEMO. Реальная отправка для маркеров заблокирована.</p>
+        <template v-else>
+          <p v-if="!cycle18.marker_demo || cycle18.marker_demo.result === 'WAITING'">Поиск подтверждённой пары 2/3 → 3/2. Неподходящие игры пропускаются; лимита ожидания сигнала нет.</p>
+          <p v-else>Раздачи {{ cycle18.marker_demo.source_round_numbers?.join(' → ') }} · цель №{{ cycle18.marker_demo.round_number }} · масть {{ suits[cycle18.marker_demo.suit]?.[0] || '—' }} · <strong>{{ cycle18.marker_demo.result }}</strong><span v-if="cycle18.marker_demo.net != null"> · виртуальный итог {{ cycle18.marker_demo.net }} ₽. Тест завершён, повторов в этой сессии нет.</span></p>
+        </template>
+      </div>
       <div v-if="activeStrategy === 'vote_3_10_24_31_40_after_3_losses'" class="diagnostic" data-testid="strategy-eight-status">
         <p><strong>Стратегия №8:</strong> {{ eightPhaseLabel }} · виртуальных LOSE: {{ eightGate?.virtual_losses ?? 0 }}/{{ eightGate?.required_losses ?? strategyInfo.entry_losses ?? 3 }} · следующий денежный шаг: {{ eightGate?.step ?? 1 }}/9.</p>
         <p>Режим {{ live.mode }} · учтённых денежных шагов: {{ eightGate?.wagers ?? 0 }} · WIN {{ eightGate?.wins ?? 0 }} · LOSE {{ eightGate?.losses ?? 0 }}. В DEMO шаги моделируются; в LIVE учитываются только принятые и подтверждённые ставки.</p>
