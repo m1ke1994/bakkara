@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from playwright.async_api import BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
-from .draw_rules import player_card_count, resolved_baccarat_outcome
+from .draw_rules import banker_card_count, player_card_count, resolved_baccarat_outcome
 from .cycle18 import moment
 from .config import settings
 from .live_bets import LiveBets, settle_test_hand
@@ -1275,11 +1275,15 @@ class BrowserService:
         loop = asyncio.get_running_loop()
         page = self.page
         deadline = loop.time() + max(8.0, min(30.0, settings.finished_recovery_timeout_seconds))
+        banker_turn_seen = False
+        previous_ranks = None
         while page is not None and not page.is_closed():
             async with self.page_lock:
                 outcome = await self._confirm_outcome_from_snapshot(
                     game, cards, snapshot, page=page, allow_missing_player=True)
                 if outcome:
+                    outcome["banker_final_count"] = len(outcome["banker_cards"])
+                    outcome["banker_count_evidence"] = "FULL_HAND"
                     return outcome
             # Keep actual partial Banker evidence visible and stored separately
             # from the final-hand flag; never convert it into a marker.
@@ -1292,6 +1296,30 @@ class BrowserService:
                 await asyncio.to_thread(self.store.record_banker_snapshot,
                                         game.game_id, game.round_number, cards,
                                         snapshot["banker_cards"])
+            if same_game and snapshot.get("cards") == cards:
+                banker_turn_seen = banker_turn_seen or bool(snapshot.get("banker_turn"))
+                ranks = snapshot.get("banker_initial_ranks") or []
+                required = banker_card_count(cards, ranks)
+                # Re-read the first two ranks in the same game, and confirm
+                # that the Player's final size obeys the draw rule as well.
+                if (len(ranks) == 2 and required in (2, 3)
+                        and player_card_count(cards, ranks) == len(cards)
+                        and ranks == previous_ranks):
+                    count_record = await asyncio.to_thread(
+                        self.store.confirm_banker_count, game.game_id, game.round_number,
+                        cards, list(ranks), banker_turn_seen=banker_turn_seen)
+                    if count_record:
+                        current = self.current_observation
+                        if current and current.get("game_id") == game.game_id:
+                            current.update(count_record)
+                            self.state_version += 1
+                        self.event("INFO", f"MARKER_BANKER_COUNT №{game.round_number}: "
+                                   f"{required}; {count_record['banker_count_evidence']}. "
+                                   "Неизвестные карты не подставляются.")
+                        return count_record
+                previous_ranks = list(ranks)
+            else:
+                previous_ranks = None
             current = self.current_observation
             if same_game and current and current.get("game_id") == game.game_id:
                 current["banker_cards"] = snapshot.get("banker_cards") or current.get("banker_cards") or []
@@ -1783,6 +1811,12 @@ class BrowserService:
                     return (node?.getAttribute('data-rank') || text(node)).toUpperCase();
                   });
                   const banker_initial_ranks = banker_ranks.slice(0, 2);
+                  // The exact visible turn label is additional evidence, not a substitute
+                  // for the deterministic draw rule or proof of a card face.
+                  const banker_turn = Boolean(playerSide && bankerSide &&
+                    [...document.querySelectorAll('body *')].some(node =>
+                      node.children.length === 0 && visible(node) &&
+                      /^(?:ход банкира|banker(?:'s)? turn)$/i.test(text(node))));
                   const banker_cards = [];
                   let banker_pending_card_slots = 0;
                   for (const [index, box] of (playerOnly ? [] : bankerBoxes).entries()) {
@@ -1871,7 +1905,7 @@ class BrowserService:
                       player_card_ranks: rankCount,
                       player_card_suits: suitCount
                     },
-                    banker_initial_ranks, banker_ranks, banker_cards,
+                    banker_initial_ranks, banker_ranks, banker_cards, banker_turn,
                     banker_card_boxes: bankerBoxes.length, banker_pending_card_slots,
                     banker_slot_evidence: bankerBoxes.map(box => ({
                       text: text(box).slice(0, 80),
@@ -1941,6 +1975,7 @@ class BrowserService:
             "cards": (data_frame or {}).get("cards", []),
             "pending_card_slots": (data_frame or {}).get("pending_card_slots", 0),
             "banker_initial_ranks": (data_frame or {}).get("banker_initial_ranks", []),
+            "banker_turn": bool((data_frame or {}).get("banker_turn")),
             "banker_ranks": (data_frame or {}).get("banker_ranks", []),
             "banker_cards": (data_frame or {}).get("banker_cards", []),
             "banker_card_boxes": (data_frame or {}).get("banker_card_boxes", 0),
@@ -3085,11 +3120,12 @@ class BrowserService:
                             outcome = await self._complete_marker_hand(game, cards, outcome_snapshot)
                             if outcome:
                                 self.event("INFO", f"MARKER_HAND №{game.round_number}: "
-                                           f"{len(cards)}/{len(outcome['banker_cards'])}; "
-                                           f"Игрок: {cards}; Банкир: {outcome['banker_cards']}.")
+                                           f"{len(cards)}/{outcome['banker_final_count']}; "
+                                           f"Игрок: {cards}; прочитанные карты Банкира: {outcome['banker_cards']}; "
+                                           f"основание: {outcome['banker_count_evidence']}.")
                             else:
                                 self.event("WARNING", f"MARKER_SOURCE_NOT_VERIFIED №{game.round_number}: "
-                                           "Игрок сохранён, но Банкир не финализирован.")
+                                           "Игрок сохранён, но количество карт Банкира не подтверждено.")
                             demo = await self._refresh_marker_virtual(dict(self.current_observation or {}))
                             if demo and demo.get("game_id") == game.game_id and demo.get("result") in ("WIN", "LOSE"):
                                 self.event("INFO", f"MARKER_VIRTUAL_RESULT №{game.round_number}: {demo['result']}.")

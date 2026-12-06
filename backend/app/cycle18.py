@@ -124,12 +124,25 @@ def verified_banker_cards(row: dict[str, Any] | None) -> list[dict[str, Any]]:
     return captured_cards({**row, "cards_json": row.get("banker_cards_json")})
 
 
+def verified_banker_count(row: dict[str, Any] | None) -> int | None:
+    if not row:
+        return None
+    cards = verified_banker_cards(row)
+    if cards:
+        return len(cards)
+    count = row.get("banker_final_count")
+    if (count in (2, 3) and row.get("banker_count_evidence") in
+            ("DRAW_RULE", "DRAW_RULE+BANKER_TURN")):
+        return count
+    return None
+
+
 def source_verified(row: dict[str, Any] | None, strategy: str) -> bool:
     """The hot-suit strategy must not depend on calculated_suit/suit_map."""
     if strategy in (STRATEGY_HOT_8, STRATEGY_53, STRATEGY_SECOND_CARD):
         return bool(verified_player_cards(row))
     if strategy == STRATEGY_MARKERS:
-        return bool(verified_player_cards(row) and verified_banker_cards(row))
+        return bool(verified_player_cards(row) and verified_banker_count(row))
     return bool(verified_suit(row)) if row else False
 
 
@@ -285,9 +298,9 @@ def marker_analysis(number: int, sources: dict[int, dict[str, Any]]) -> dict[str
             or not is_next(first, second)):
         return None
     first_player, second_player = verified_player_cards(first), verified_player_cards(second)
-    first_banker, second_banker = verified_banker_cards(first), verified_banker_cards(second)
-    if (len(first_player) != 2 or len(first_banker) != 3
-            or len(second_player) != 3 or len(second_banker) != 2):
+    first_count, second_count = verified_banker_count(first), verified_banker_count(second)
+    if (len(first_player) != 2 or first_count != 3
+            or len(second_player) != 3 or second_count != 2):
         return None
     symbol = normalize_suit(second_player[1].get("suit"))
     if symbol is None:
@@ -508,8 +521,8 @@ def preview_two_rounds(current_round: int | None, sources: dict[int, dict[str, A
                 if strategy == STRATEGY_MARKERS:
                     if not verified_player_cards(record):
                         detail = "финальная рука Игрока не подтверждена"
-                    elif not verified_banker_cards(record):
-                        detail = "финальная рука Банкира не подтверждена"
+                    elif not verified_banker_count(record):
+                        detail = "количество карт Банкира не подтверждено"
                     else:
                         detail = "источник недоступен"
                 else:
@@ -773,6 +786,7 @@ class Cycle18Engine:
                 SELECT game_id,round_number,discovered_at,finished_at,
                        cards_json,completeness,calculated_suit,calculation_status,
                        final_snapshot_reverified,player_hand_final,banker_hand_final,banker_cards_json,
+                       banker_final_count,banker_count_evidence,
                        scan_result,reason,last_scanned_at,observed_at,baccarat_outcome
                 FROM observations
                 WHERE discovered_at>=?
@@ -821,6 +835,7 @@ class Cycle18Engine:
                         "banker_cards_count": len(json.loads(hand.get("banker_cards_json") or "[]")),
                         "player_hand_final": bool(verified_player_cards(hand)),
                         "banker_hand_final": bool(verified_banker_cards(hand)),
+                        "banker_final_count": verified_banker_count(hand),
                         "calculation_status": hand["calculation_status"],
                         "scan_result": hand.get("scan_result", "DISCOVERED"),
                         "reason": hand.get("reason", ""),
@@ -1122,7 +1137,8 @@ class Cycle18Engine:
         audit_signature = (sid, strategy,
             tuple((row["game_id"], row["round_number"], row["cards_json"], row["calculation_status"],
                    row["final_snapshot_reverified"], row["player_hand_final"], row["finished_at"],
-                    row.get("banker_hand_final"), row.get("baccarat_outcome")) for row in rows),
+                    row.get("banker_hand_final"), row.get("banker_final_count"),
+                    row.get("banker_count_evidence"), row.get("baccarat_outcome")) for row in rows),
             tuple((row["target_game_id"], row["predicted_suit"], row["result"]) for row in forecasts))
         if audit_signature != getattr(self, "_audit_signature", None):
             self._historical_audit = audit_history(self.path, sid, rows, strategy)

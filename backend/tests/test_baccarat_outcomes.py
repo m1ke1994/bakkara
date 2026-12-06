@@ -480,3 +480,50 @@ def test_marker_1039_1040_1041_persisted_both_hands_and_virtual_loss(tmp_path):
     assert result["marker_demo"]["result"] == "LOSE"
     assert result["marker_demo"]["net"] == -10
     assert result["statistics"]["losses"] == 1
+
+
+def test_marker_count_without_third_banker_face(tmp_path):
+    from app.cycle18 import STRATEGY_MARKERS
+    store = ObservationStore(tmp_path / "count-only.sqlite3")
+    engine = Cycle18Engine(store.path)
+    engine.save_strategy(STRATEGY_MARKERS)
+    engine.start_session()
+    first = Game("count-10", "https://example.test/10", "", "10", "Завершена", 10)
+    player = hand("10", "6")
+    banker = hand("A", "2")
+    store.upsert(first, player, "CONFIRMED", finished_confirmed=True,
+                 final_snapshot_reverified=True, player_hand_final=True)
+    assert store.record_banker_snapshot(first.game_id, first.round_number, player, banker)
+    assert store.confirm_banker_count(first.game_id, first.round_number, player, ["A"]) is None
+    result = store.confirm_banker_count(first.game_id, first.round_number, player, ["A", "2"],
+                                        banker_turn_seen=True)
+    assert result["banker_final_count"] == 3
+    assert result["banker_count_evidence"] == "DRAW_RULE+BANKER_TURN"
+    assert result["banker_cards"] == banker
+    assert not result["banker_hand_final"]
+    saved = store.get(first.game_id)
+    assert saved["banker_final_count"] == 3 and not saved["banker_hand_final"]
+    assert store.history()[0]["banker_final_count"] == 3
+    second = Game("count-11", "https://example.test/11", "", "11", "Завершена", 11)
+    second_player = hand("K", "3", "9")
+    store.upsert(second, second_player, "CONFIRMED", finished_confirmed=True,
+                 final_snapshot_reverified=True, player_hand_final=True)
+    assert store.confirm_banker_count(second.game_id, second.round_number, second_player,
+                                      ["2", "2"])["banker_final_count"] == 2
+    target = Game("count-12", "https://example.test/12", "", "12", "Не началась", 12)
+    store.upsert(target, [], "PARTIAL", "", "SCANNING")
+    state = engine.refresh({"game_id": target.game_id, "round_number": "12"})
+    assert state["current"]["predicted_suit"] == "clubs"
+    assert state["current"]["source_round_numbers"] == [10, 11]
+
+
+def test_banker_turn_does_not_override_natural_or_missing_ranks(tmp_path):
+    store = ObservationStore(tmp_path / "count-natural.sqlite3")
+    game = Game("natural", "https://example.test/20", "", "20", "Завершена", 20)
+    player = hand("4", "4")
+    store.upsert(game, player, "CONFIRMED", finished_confirmed=True,
+                 final_snapshot_reverified=True, player_hand_final=True)
+    assert store.confirm_banker_count(game.game_id, "20", player, ["A"], banker_turn_seen=True) is None
+    result = store.confirm_banker_count(game.game_id, "20", player, ["A", "2"], banker_turn_seen=True)
+    assert result["banker_final_count"] == 2
+    assert result["banker_count_evidence"] == "DRAW_RULE"

@@ -192,9 +192,10 @@ const latest53Hand = computed(() => fullHistory.value[0] || null)
 const cardLine = cards => (cards || []).map(card => `${card.rank}${suits[card.suit]?.[0] || ''}`).join(' ') || 'ожидаем карты'
 const markerMode = computed(() => activeStrategy.value === 'markers_2_3_to_3_2')
 const showBanker = computed(() => markerMode.value || activeStrategy.value === 'facecards_53')
-const handMarker = item => item.player_hand_final && item.final_snapshot_reverified && item.banker_hand_final
-  && [2, 3].includes(item.player_cards?.length) && [2, 3].includes(item.banker_cards?.length)
-  ? `${item.player_cards.length}/${item.banker_cards.length}` : null
+const bankerCount = item => item.banker_hand_final ? item.banker_cards?.length : item.banker_final_count
+const handMarker = item => item.player_hand_final && item.final_snapshot_reverified
+  && [2, 3].includes(item.player_cards?.length) && [2, 3].includes(bankerCount(item))
+  ? `${item.player_cards.length}/${bankerCount(item)}` : null
 const baccaratLabel = outcome => ({ PLAYER: 'Игрок', BANKER: 'Банкир', DRAW: 'X · ничья' }[outcome] || 'неизвестен')
 const filteredHistory = computed(() => {
   const term = historySearch.value.trim().toLowerCase()
@@ -245,6 +246,8 @@ function downloadHistoryCsv() {
     ['Карты Банкира', item => (item.banker_cards || []).map(card => card.rank + (suits[card.suit]?.[0] || '')).join(' ')],
     ['Игрок подтверждён', item => item.player_hand_final && item.final_snapshot_reverified ? 'Да' : 'Нет'],
     ['Банкир подтверждён', item => item.banker_hand_final ? 'Да' : 'Нет'],
+    ['Количество карт Банкира', item => bankerCount(item) ?? ''],
+    ['Основание количества', item => item.banker_count_evidence || ''],
     ['Маркер Игрок/Банкир', item => handMarker(item) || ''],
     ['Расчётная масть', item => suits[item.calculated_suit]?.[0] || ''],
     ['Масть прогноза', item => suits[item.forecast_suit]?.[0] || ''],
@@ -578,7 +581,7 @@ onBeforeUnmount(() => {
            <p>Карта-источник: {{ currentForecast?.trigger_card || '—' }} · Зеркало: {{ currentForecast?.mirrored ? 'да' : 'нет' }} · Масть: {{ suits[currentForecast?.predicted_suit || currentForecast?.provisional_suit]?.[0] || '—' }} · Осталось пропустить: {{ currentForecast?.pause_remaining || 0 }}.</p>
            <p>Статус сигнала: {{ currentForecast?.available ? 'СИГНАЛ' : currentForecast?.pause_remaining ? 'ПАУЗА' : currentForecast?.provisional_suit ? 'ОЖИДАНИЕ' : 'ПРОПУСК' }} · {{ currentForecast?.skip_reason || (currentForecast?.available ? 'Фильтр ничьих подтверждён' : 'Ожидаем условия стратегии') }}</p>
          </div>
-        <p v-else-if="markerMode" class="diagnostic">Маркеры Игрок/Банкир: 2/3 → 3/2. Обе руки должны быть подтверждены. После этой пары прогноз строится на следующую раздачу по второй карте Игрока.</p>
+        <p v-else-if="markerMode" class="diagnostic">Маркеры Игрок/Банкир: 2/3 → 3/2. Карты Игрока и количество карт Банкира должны быть подтверждены. После этой пары прогноз строится на следующую раздачу по второй карте Игрока.</p>
         <p v-else-if="activeStrategy === 'second_player_card'" class="diagnostic">Прогрев не требуется: первая подтверждённая рука Игрока N сразу даёт прогноз на N+1. Пока результат N не подтверждён, прогноз и LIVE-ставка отсутствуют.</p>
         <p v-else class="diagnostic">Подготовка: {{ cycle18.warmup_required ?? 20 }} уникальных подтверждённых рук. {{ activeStrategy === 'n18' ? 'Для игры N используем масть N−18.' : 'Для игры N голосуют масти N−3, N−10, N−24, N−31 и N−40 по исходной таблице. При равенстве: ♥ → ♦ → ♣ → ♠.' }} Пропущенный источник не заменяем соседним. Для голосования достаточно 3–4 проверенных источников только при строгом большинстве; при 5/5 действует прежнее правило равенства. Неполное голосование помечается отдельно. LIVE-ставка возможна только по подтверждённому прогнозу и открытому рынку.</p>
         <p v-if="currentForecast?.strategy_five_applied" class="diagnostic">Стратегия 5 · шаг 3: {{ suits[currentForecast.base_predicted_suit]?.[0] || '—' }} + {{ suits[currentForecast.strategy_five_previous_suit]?.[0] || '—' }} → {{ suits[currentForecast.predicted_suit]?.[0] || '—' }} · обратная таблица</p>
@@ -721,9 +724,10 @@ onBeforeUnmount(() => {
                  <div v-if="item.banker_cards?.length" class="history-card-line">
                    <span v-for="(card, index) in item.banker_cards" :key="card.position || index" class="history-card" :class="isRedSuit(card.suit) ? 'red-suit' : 'black-suit'">{{ card.rank }}{{ suits[card.suit]?.[0] || '' }}</span>
                  </div><span v-else class="prediction-none">—</span>
-                 <small :class="item.banker_hand_final ? 'win-text' : 'history-forecast-note'">{{ item.banker_hand_final ? 'Подтверждён' : 'Не подтверждён' }}</small>
+                 <small :class="item.banker_hand_final || (markerMode && bankerCount(item)) ? 'win-text' : 'history-forecast-note'">{{ item.banker_hand_final ? 'Подтверждён' : markerMode && bankerCount(item) ? 'Количество: ' + bankerCount(item) + ' (по правилу добора)' : 'Не подтверждён' }}</small>
+                 <small v-if="markerMode && bankerCount(item) === 3 && (item.banker_cards?.length || 0) < 3" class="history-forecast-note">Третья карта: ранг и масть не считаны</small>
                </td>
-               <td v-if="markerMode"><strong v-if="handMarker(item)" :class="['2/3', '3/2'].includes(handMarker(item)) ? 'win-text' : ''">{{ handMarker(item) }}</strong><small v-else class="history-forecast-note">{{ !item.player_hand_final || !item.final_snapshot_reverified ? 'Не подтверждён Игрок' : 'Не подтверждён Банкир' }}</small></td>
+               <td v-if="markerMode"><strong v-if="handMarker(item)" :class="['2/3', '3/2'].includes(handMarker(item)) ? 'win-text' : ''">{{ handMarker(item) }}</strong><small v-else class="history-forecast-note">{{ !item.player_hand_final || !item.final_snapshot_reverified ? 'Не подтверждён Игрок' : 'Не подтверждено количество Банкира' }}</small></td>
                <td v-if="activeStrategy === 'facecards_53'">{{ baccaratLabel(item.baccarat_outcome) }}</td>
               <td><span v-if="item.calculated_suit" class="calculated-suit" :class="isRedSuit(item.calculated_suit) ? 'red-suit' : 'black-suit'" title="Масть, рассчитанная из карт этой раздачи">{{ suits[item.calculated_suit]?.[0] || '—' }}</span><span v-else class="prediction-none">—</span></td>
               <td class="history-forecast-cell">

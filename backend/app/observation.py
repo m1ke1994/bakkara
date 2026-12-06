@@ -589,6 +589,8 @@ class ObservationStore:
                 "baccarat_outcome": "TEXT NOT NULL DEFAULT ''",
                 "banker_cards_json": "TEXT NOT NULL DEFAULT '[]'",
                 "banker_hand_final": "INTEGER NOT NULL DEFAULT 0",
+                "banker_final_count": "INTEGER",
+                "banker_count_evidence": "TEXT NOT NULL DEFAULT ''",
                 "outcome_confirmed_at": "TEXT",
             }
             for name, declaration in migrations.items():
@@ -1024,7 +1026,8 @@ class ObservationStore:
                 # A corrected Player hand invalidates any earlier Banker
                 # comparison until both complete hands are checked again.
                 db.execute("""UPDATE observations SET baccarat_outcome='UNKNOWN',
-                    banker_cards_json='[]',banker_hand_final=0,outcome_confirmed_at=NULL
+                    banker_cards_json='[]',banker_hand_final=0,outcome_confirmed_at=NULL,
+                    banker_final_count=NULL,banker_count_evidence=''
                     WHERE game_id=?""", (game.game_id,))
             if needs_unknown:
                 db.execute("""UPDATE observations SET baccarat_outcome='UNKNOWN' WHERE game_id=?
@@ -1036,6 +1039,40 @@ class ObservationStore:
             if merged_cards and (stored_finished or stored_hand_final):
                 self._trim_completed_history(db)
             return True
+
+    def confirm_banker_count(self, game_id: str, round_number: str,
+                             player_cards: list[dict[str, Any]], initial_ranks: list[str],
+                             *, banker_turn_seen: bool = False) -> dict[str, Any] | None:
+        """Confirm required hand size without inventing unseen Banker card faces."""
+        from .draw_rules import banker_card_count, player_card_count
+        if len(initial_ranks) != 2 or player_card_count(player_cards, initial_ranks) != len(player_cards):
+            return None
+        count = banker_card_count(player_cards, initial_ranks)
+        if count not in (2, 3):
+            return None
+        evidence = "DRAW_RULE+BANKER_TURN" if count == 3 and banker_turn_seen else "DRAW_RULE"
+        with sqlite3.connect(self.path, timeout=3) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT round_number,cards_json,player_hand_final,
+                final_snapshot_reverified,banker_hand_final,banker_cards_json,banker_final_count
+                FROM observations WHERE game_id=?""", (game_id,)).fetchone()
+            if (not row or row[0] != round_number or json.loads(row[1]) != player_cards
+                    or not row[2] or row[3] != 1):
+                return None
+            observed = json.loads(row[5] or "[]")
+            if len(observed) > count or (row[4] and len(observed) != count):
+                return None
+            if any(card.get("position") in (1, 2) and
+                   card.get("rank") != initial_ranks[card["position"] - 1] for card in observed):
+                return None
+            if row[6] is not None and row[6] != count:
+                return None
+            if row[4]:
+                evidence = "FULL_HAND"
+            db.execute("""UPDATE observations SET banker_final_count=?,banker_count_evidence=?
+                WHERE game_id=?""", (count, evidence, game_id))
+        return {"banker_final_count": count, "banker_count_evidence": evidence,
+                "banker_cards": observed, "banker_hand_final": bool(row[4])}
 
     def record_banker_snapshot(
         self, game_id: str, round_number: str, player_cards: list[dict[str, Any]],
@@ -1098,10 +1135,11 @@ class ObservationStore:
                     or not row["outcome_confirmed_at"]):
                 now = datetime.now(timezone.utc).isoformat()
                 db.execute("""UPDATE observations SET baccarat_outcome=?,banker_cards_json=?,
-                    banker_hand_final=1,player_score=?,banker_score=?,
+                    banker_hand_final=1,banker_final_count=?,banker_count_evidence='FULL_HAND',
+                    player_score=?,banker_score=?,
                     outcome_confirmed_at=?,finished_at=COALESCE(finished_at,?)
                     WHERE game_id=?""",
-                    (outcome, json.dumps(banker_cards, ensure_ascii=False),
+                    (outcome, json.dumps(banker_cards, ensure_ascii=False), len(banker_cards),
                      str(player_points), str(banker_points), now, now, game_id))
         return {"game_id": game_id, "round_number": round_number,
                 "baccarat_outcome": outcome, "player_score": player_points,
@@ -1127,6 +1165,9 @@ class ObservationStore:
                 "baccarat_outcome": row["baccarat_outcome"],
                 "banker_cards": json.loads(row["banker_cards_json"] or "[]"),
                 "banker_hand_final": bool(row["banker_hand_final"]),
+                "banker_final_count": (len(json.loads(row["banker_cards_json"] or "[]"))
+                                       if row["banker_hand_final"] else row["banker_final_count"]),
+                "banker_count_evidence": "FULL_HAND" if row["banker_hand_final"] else row["banker_count_evidence"],
                 "outcome_confirmed_at": row["outcome_confirmed_at"],
                 "prediction_for_next_round": row["prediction_for_next_round"],
                 "outgoing_prediction": row["prediction_for_next_round"],
@@ -1140,7 +1181,7 @@ class ObservationStore:
             row = db.execute("""SELECT game_id,url,round_number,discovered_at,finished_at,cards_json,
                 completeness,reason,list_position,site_status,player_score,banker_score,scan_result,last_scanned_at,game_time,final_snapshot_reverified,
                 observed_at,calculated_suit,calculation_status,prediction_for_next_round,prediction_checked,prediction_hit,
-                player_hand_final,baccarat_outcome,banker_cards_json,banker_hand_final,outcome_confirmed_at
+                player_hand_final,baccarat_outcome,banker_cards_json,banker_hand_final,outcome_confirmed_at,banker_final_count,banker_count_evidence
                 FROM observations WHERE game_id=?""", (game_id,)).fetchone()
         if not row:
             return None
@@ -1224,7 +1265,7 @@ class ObservationStore:
             rows = db.execute("""SELECT game_id,url,round_number,discovered_at,finished_at,cards_json,
                 completeness,reason,list_position,site_status,player_score,banker_score,scan_result,last_scanned_at,game_time,final_snapshot_reverified,
                 observed_at,calculated_suit,calculation_status,prediction_for_next_round,prediction_checked,prediction_hit,
-                player_hand_final,baccarat_outcome,banker_cards_json,banker_hand_final,outcome_confirmed_at
+                player_hand_final,baccarat_outcome,banker_cards_json,banker_hand_final,outcome_confirmed_at,banker_final_count,banker_count_evidence
                 FROM observations WHERE cards_json<>'[]'
                     AND (player_hand_final=1 OR finished_at IS NOT NULL)
                 ORDER BY COALESCE(NULLIF(observed_at,''),last_scanned_at,discovered_at) DESC,discovered_at DESC LIMIT ?""", (limit,)).fetchall()
