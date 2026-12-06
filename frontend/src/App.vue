@@ -1,5 +1,6 @@
 <script setup>
 import StakePlanner from './StakePlanner.vue'
+import MarkerAnalysis from './MarkerAnalysis.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { shouldApplySnapshot } from './stateVersion.js'
 
@@ -406,6 +407,7 @@ onBeforeUnmount(() => {
         <a href="#observation">Наблюдение</a>
         <a href="#forecasts">Прогнозы</a>
         <a href="#history">История</a>
+        <a href="#marker-analysis">Маркеры</a>
         <a href="#events">События</a>
       </nav>
     </header>
@@ -418,6 +420,7 @@ onBeforeUnmount(() => {
       <article><span>Браузер</span><strong :class="badge(state.browser)">{{ label('browser', state.browser) }}</strong></article>
       <article><span>Авторизация</span><strong :class="badge(state.authorization)">{{ label('authorization', state.authorization) }}</strong></article>
     </section>
+    <MarkerAnalysis :api="api" />
     <section class="events strategy-panel" aria-label="Выбор фильтра прогнозирования">
       <div class="section-title"><div><p class="eyebrow">СТРАТЕГИЯ / ФИЛЬТР</p><h2>Выберите алгоритм прогнозирования</h2></div><span class="standalone-label">На сервере: {{ strategyOptions.find(item => item.id === strategyInfo.selected)?.label || '—' }}</span></div>
       <div class="strategy-options" role="radiogroup" aria-label="Фильтр прогноза">
