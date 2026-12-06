@@ -398,3 +398,85 @@ def test_old_page_captures_late_banker_card_without_holding_next_page(tmp_path):
         assert service.store.get(game.game_id)["banker_cards"] == hand("A", "A", "3")
 
     asyncio.run(run())
+
+
+def test_marker_banker_partial_snapshot_and_confirmed_final(tmp_path):
+    store = ObservationStore(tmp_path / "marker-banker.sqlite3")
+    game = Game("marker-1039", "https://example.test/1039", "", "1039", "Завершена", 0)
+    player = hand("10", "6")
+    banker = hand("A", "2", "7")
+    store.upsert(game, player, "CONFIRMED", finished_confirmed=True,
+                 final_snapshot_reverified=True, player_hand_final=True)
+    assert store.record_banker_snapshot(game.game_id, game.round_number, player, banker[:2])
+    partial = store.get(game.game_id)
+    assert partial["banker_cards"] == banker[:2]
+    assert not partial["banker_hand_final"]
+    assert store.history()[0]["banker_cards"] == banker[:2]
+    assert store.confirm_baccarat_outcome(game.game_id, game.round_number, player, banker)
+    assert not store.record_banker_snapshot(game.game_id, game.round_number, player, banker[:1])
+    final = store.get(game.game_id)
+    assert final["banker_hand_final"] and final["banker_cards"] == banker
+
+
+def test_chromium_banker_suit_aria_title_and_alt():
+    async def run():
+        service = object.__new__(BrowserService)
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            service.page = page
+            try:
+                await page.set_content("""
+                    <style>.baccarat-player__card-box {display:block;min-height:20px}</style>
+                    <div class="baccarat-player">
+                      <span class="baccarat-player__name">Банкир</span>
+                      <div class="baccarat-player__cards">
+                        <div class="baccarat-player__card-box" data-rank="A" aria-label="hearts">A</div>
+                        <div class="baccarat-player__card-box" title="clubs"><span>2</span></div>
+                        <div class="baccarat-player__card-box"><span>7</span><img alt="diamonds" width="12" height="12"></div>
+                      </div>
+                    </div>
+                """)
+                snap = await service._inspect_game_dom("Игрок", "Банкир")
+                assert snap["banker_cards"] == hand("A", "2", "7")
+                assert snap["banker_pending_card_slots"] == 0
+            finally:
+                await browser.close()
+    asyncio.run(run())
+
+
+def test_marker_1039_1040_1041_persisted_both_hands_and_virtual_loss(tmp_path):
+    """Regression fixture: same hand sizes as reported, not a reconstruction of live cards."""
+    from app.cycle18 import STRATEGY_MARKERS
+    store = ObservationStore(tmp_path / "marker-sequence.sqlite3")
+    engine = Cycle18Engine(store.path)
+    engine.save_strategy(STRATEGY_MARKERS)
+    engine.start_session()
+    with sqlite3.connect(store.path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS live_control(id INTEGER PRIMARY KEY, mode TEXT)")
+        db.execute("INSERT OR REPLACE INTO live_control(id,mode) VALUES(1,'DEMO')")
+
+    def complete(n, player, banker):
+        game = Game(f"g{n}", f"https://example.test/{n}", "", str(n), "Завершена", n)
+        store.upsert(game, player, "CONFIRMED", finished_confirmed=True,
+                     final_snapshot_reverified=True, player_hand_final=True)
+        assert store.confirm_baccarat_outcome(game.game_id, str(n), player, banker)
+        return game
+
+    complete(1039, hand("10", "6"), hand("A", "2", "7"))
+    second = hand("K", "3", "9")
+    second[1]["suit"] = "hearts"
+    complete(1040, second, hand("2", "2"))
+    target = Game("g1041", "https://example.test/1041", "", "1041", "Не началась", 1041)
+    store.upsert(target, [], "PARTIAL", "", "SCANNING")
+    forecast = engine.refresh({"game_id": "g1041", "round_number": "1041"}, marker_predeal=True)
+    assert forecast["current"]["predicted_suit"] == "hearts"
+    assert forecast["current"]["source_round_numbers"] == [1039, 1040]
+    assert forecast["marker_demo"]["result"] == "PENDING"
+    player = hand("J", "8")
+    player[0]["suit"] = "spades"
+    complete(1041, player, hand("3", "4"))
+    result = engine.refresh()
+    assert result["marker_demo"]["result"] == "LOSE"
+    assert result["marker_demo"]["net"] == -10
+    assert result["statistics"]["losses"] == 1

@@ -505,8 +505,16 @@ def preview_two_rounds(current_round: int | None, sources: dict[int, dict[str, A
                 detail = "неоднозначен: несколько игр с этим номером"
             else:
                 record = records[0]
-                detail = ("финальная рука Игрока не подтверждена"
-                          if not source_verified(record, strategy) else "источник недоступен")
+                if strategy == STRATEGY_MARKERS:
+                    if not verified_player_cards(record):
+                        detail = "финальная рука Игрока не подтверждена"
+                    elif not verified_banker_cards(record):
+                        detail = "финальная рука Банкира не подтверждена"
+                    else:
+                        detail = "источник недоступен"
+                else:
+                    detail = ("финальная рука Игрока не подтверждена"
+                              if not source_verified(record, strategy) else "источник недоступен")
                 reason = str(record.get("reason") or "").strip()
                 if reason:
                     detail += f" ({reason})"
@@ -810,6 +818,9 @@ class Cycle18Engine:
                         "game_id": hand["game_id"],
                         "round_number": hand["round_number"],
                         "cards_count": len(json.loads(hand["cards_json"] or "[]")),
+                        "banker_cards_count": len(json.loads(hand.get("banker_cards_json") or "[]")),
+                        "player_hand_final": bool(verified_player_cards(hand)),
+                        "banker_hand_final": bool(verified_banker_cards(hand)),
                         "calculation_status": hand["calculation_status"],
                         "scan_result": hand.get("scan_result", "DISCOVERED"),
                         "reason": hand.get("reason", ""),

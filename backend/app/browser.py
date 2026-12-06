@@ -1274,13 +1274,33 @@ class BrowserService:
         """For virtual marker analysis keep the same page until both hands are final."""
         loop = asyncio.get_running_loop()
         page = self.page
-        deadline = loop.time() + max(3.0, min(30.0, settings.finished_recovery_timeout_seconds))
+        deadline = loop.time() + max(8.0, min(30.0, settings.finished_recovery_timeout_seconds))
         while page is not None and not page.is_closed():
             async with self.page_lock:
                 outcome = await self._confirm_outcome_from_snapshot(
                     game, cards, snapshot, page=page, allow_missing_player=True)
                 if outcome:
                     return outcome
+            # Keep actual partial Banker evidence visible and stored separately
+            # from the final-hand flag; never convert it into a marker.
+            actual = urlparse(snapshot.get("url") or "")
+            expected = urlparse(game.url)
+            same_game = (actual.scheme, actual.netloc, actual.path.rstrip("/")) == (
+                expected.scheme, expected.netloc, expected.path.rstrip("/"))
+            if (same_game and snapshot.get("cards") == cards
+                    and snapshot.get("banker_cards")):
+                await asyncio.to_thread(self.store.record_banker_snapshot,
+                                        game.game_id, game.round_number, cards,
+                                        snapshot["banker_cards"])
+            current = self.current_observation
+            if same_game and current and current.get("game_id") == game.game_id:
+                current["banker_cards"] = snapshot.get("banker_cards") or current.get("banker_cards") or []
+                current["banker_hand_final"] = False
+                current["reason"] = (
+                    f"Игрок подтверждён ({len(cards)}); Банкир: "
+                    f"{len(current['banker_cards'])}/{snapshot.get('banker_card_boxes', 0)} "
+                    f"прочитано, пустых позиций {snapshot.get('banker_pending_card_slots', 0)}.")
+                self.state_version += 1
             if loop.time() >= deadline:
                 break
             await asyncio.sleep(0.15)
@@ -1288,7 +1308,10 @@ class BrowserService:
                 snapshot = await self._inspect_game_dom(
                     settings.player_name_text, settings.banker_name_text, page=page)
         self.event("WARNING", f"MARKER_INCOMPLETE №{game.round_number}: "
-                   "финальные карты Банкира не подтверждены; маркер исключён.")
+                   f"финальные карты Банкира не подтверждены; "
+                   f"прочитано {len(snapshot.get('banker_cards') or [])}, "
+                   f"позиций {snapshot.get('banker_card_boxes', 0)}, "
+                   f"пустых {snapshot.get('banker_pending_card_slots', 0)}; маркер исключён.")
         return None
 
     async def _watch_outcome(
@@ -1744,11 +1767,13 @@ class BrowserService:
                     ? wrappers.find(side => [...side.querySelectorAll('.baccarat-player__name')]
                         .some(node => visible(node) && text(node).toLocaleLowerCase() === bankerName))
                     : null;
-                  const bankerBoxes = [...(bankerSide?.querySelectorAll('.baccarat-player__card-box') || [])]
+                  const bankerContainer = [...(bankerSide?.querySelectorAll('.baccarat-player__cards') || [])].find(visible) || null;
+                  const bankerBoxes = [...((bankerContainer || bankerSide)?.querySelectorAll('.baccarat-player__card-box') || [])]
                     .filter(visible);
                   const bankerRankBoxes = playerOnly ? bankerBoxes.slice(0, 2) : bankerBoxes;
                   const banker_ranks = bankerRankBoxes.map(box => {
                     const nodes = [
+                      box,
                       ...box.querySelectorAll('.baccarat-card__rank, [data-rank], [class*="card__value"], [class*="card-rank"]'),
                       ...box.querySelectorAll('*'),
                     ];
@@ -1767,6 +1792,9 @@ class BrowserService:
                       node.getAttribute('class') || '', node.getAttribute('data-v-ico') || '',
                       node.getAttribute('data-suit') || '', node.getAttribute('href') || '',
                       node.getAttribute('xlink:href') || '',
+                      node.getAttribute('aria-label') || '',
+                      node.getAttribute('title') || '',
+                      node.getAttribute('alt') || '',
                       node.children.length === 0 ? text(node) : '',
                     ].join(' ')).join(' ').toLowerCase();
                     const suit = [
@@ -1845,6 +1873,10 @@ class BrowserService:
                     },
                     banker_initial_ranks, banker_ranks, banker_cards,
                     banker_card_boxes: bankerBoxes.length, banker_pending_card_slots,
+                    banker_slot_evidence: bankerBoxes.map(box => ({
+                      text: text(box).slice(0, 80),
+                      html: (box.outerHTML || '').slice(0, 700),
+                    })),
                     player_score_text: text(playerSide?.querySelector('.baccarat-player__number')),
                     banker_score_text: text(bankerSide?.querySelector('.baccarat-player__number')),
                     cards, pending_card_slots: pending, status_texts: statusTexts,
@@ -1913,6 +1945,7 @@ class BrowserService:
             "banker_cards": (data_frame or {}).get("banker_cards", []),
             "banker_card_boxes": (data_frame or {}).get("banker_card_boxes", 0),
             "banker_pending_card_slots": (data_frame or {}).get("banker_pending_card_slots", 0),
+            "banker_slot_evidence": (data_frame or {}).get("banker_slot_evidence", []),
             "player_score_text": (data_frame or {}).get("player_score_text", ""),
             "banker_score_text": (data_frame or {}).get("banker_score_text", ""),
             "snapshot_captured_at_ms": (data_frame or {}).get("captured_at_ms"),
@@ -3052,7 +3085,11 @@ class BrowserService:
                             outcome = await self._complete_marker_hand(game, cards, outcome_snapshot)
                             if outcome:
                                 self.event("INFO", f"MARKER_HAND №{game.round_number}: "
-                                           f"{len(cards)}/{len(outcome['banker_cards'])}.")
+                                           f"{len(cards)}/{len(outcome['banker_cards'])}; "
+                                           f"Игрок: {cards}; Банкир: {outcome['banker_cards']}.")
+                            else:
+                                self.event("WARNING", f"MARKER_SOURCE_NOT_VERIFIED №{game.round_number}: "
+                                           "Игрок сохранён, но Банкир не финализирован.")
                             demo = await self._refresh_marker_virtual(dict(self.current_observation or {}))
                             if demo and demo.get("game_id") == game.game_id and demo.get("result") in ("WIN", "LOSE"):
                                 self.event("INFO", f"MARKER_VIRTUAL_RESULT №{game.round_number}: {demo['result']}.")

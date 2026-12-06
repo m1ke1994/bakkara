@@ -1037,6 +1037,38 @@ class ObservationStore:
                 self._trim_completed_history(db)
             return True
 
+    def record_banker_snapshot(
+        self, game_id: str, round_number: str, player_cards: list[dict[str, Any]],
+        banker_cards: list[dict[str, Any]],
+    ) -> bool:
+        """Store only observed Banker faces; this does not certify a final hand.
+
+        The exact persisted Player hand and game number must match.
+        Never replace a confirmed Banker hand with a partial observation.
+        """
+        if not banker_cards or len(banker_cards) > 3:
+            return False
+        positions = [card.get("position") for card in banker_cards]
+        if (positions != sorted(set(positions)) or any(p not in (1, 2, 3) for p in positions)
+                or any(not valid_card_rank(str(card.get("rank", "")))
+                       or card.get("suit") not in ("hearts", "diamonds", "clubs", "spades")
+                       for card in banker_cards)):
+            return False
+        with sqlite3.connect(self.path, timeout=3) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT round_number,cards_json,player_hand_final,
+                final_snapshot_reverified,banker_hand_final,banker_cards_json
+                FROM observations WHERE game_id=?""", (game_id,)).fetchone()
+            if (not row or row[0] != round_number or json.loads(row[1]) != player_cards
+                    or not row[2] or row[3] != 1 or row[4]):
+                return False
+            previous = json.loads(row[5] or "[]")
+            if len(banker_cards) < len(previous) or banker_cards == previous:
+                return False
+            db.execute("UPDATE observations SET banker_cards_json=? WHERE game_id=? AND banker_hand_final=0",
+                       (json.dumps(banker_cards, ensure_ascii=False), game_id))
+            return True
+
     def confirm_baccarat_outcome(
         self, game_id: str, round_number: str, player_cards: list[dict[str, Any]],
         banker_cards: list[dict[str, Any]],
